@@ -4,6 +4,7 @@ Crawl tin → Gemini score → Tạo bản tin → Gửi Email.
 """
 import difflib
 import gzip
+import imaplib
 import io
 import json
 import os
@@ -49,6 +50,7 @@ GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-3.5-flash-lite")
 EMAIL_SENDER   = os.getenv("EMAIL_SENDER", "")
 EMAIL_PASSWORD = os.getenv("EMAIL_APP_PASSWORD", "")
 EMAIL_RECIPIENT = os.getenv("EMAIL_RECIPIENT", "")
+EMAIL_RETENTION_DAYS = int(os.getenv("EMAIL_RETENTION_DAYS", "30"))
 MIN_SCORE    = int(os.getenv("MIN_SCORE", "7"))
 
 WEEKLY_CTCK_KEY = "_last_weekly_ctck_sent_at_"
@@ -1466,6 +1468,50 @@ def send_email(markdown_text: str, thread_id: str) -> None:
     except Exception as e:
         print(f"  ⚠️  Gửi email thất bại: {e}")
         raise
+
+    cleanup_old_emails()
+
+
+_IMAP_MONTHS = ("", "Jan", "Feb", "Mar", "Apr", "May", "Jun",
+                "Jul", "Aug", "Sep", "Oct", "Nov", "Dec")
+
+
+def cleanup_old_emails(retention_days: int = EMAIL_RETENTION_DAYS) -> None:
+    """Chuyển các email TApro cũ hơn retention_days ngày vào Thùng rác qua Gmail IMAP."""
+    if retention_days <= 0 or not (EMAIL_SENDER and EMAIL_PASSWORD):
+        return
+    cutoff = now_vn() - timedelta(days=retention_days)
+    imap_date = f"{cutoff.day:02d}-{_IMAP_MONTHS[cutoff.month]}-{cutoff.year}"
+    try:
+        with imaplib.IMAP4_SSL("imap.gmail.com", 993, timeout=20) as imap:
+            imap.login(EMAIL_SENDER, EMAIL_PASSWORD)
+            # Ưu tiên All Mail để dọn cả Inbox lẫn Sent; fallback về INBOX nếu không có
+            status, _ = imap.select('"[Gmail]/All Mail"')
+            if status != "OK":
+                status, _ = imap.select("INBOX")
+            if status != "OK":
+                return
+
+            criteria = f'(BEFORE {imap_date} FROM "{EMAIL_SENDER}" SUBJECT "TApro")'
+            status, data = imap.uid("SEARCH", None, criteria)
+            if status != "OK" or not data or not data[0]:
+                return
+
+            uids = data[0].split()
+            if not uids:
+                return
+
+            # Xử lý theo lô 100 UID để tránh vượt giới hạn độ dài lệnh IMAP
+            for i in range(0, len(uids), 100):
+                batch = b",".join(uids[i:i + 100])
+                st, _ = imap.uid("STORE", batch, "+X-GM-LABELS", r"(\Trash)")
+                if st != "OK":
+                    imap.uid("COPY", batch, '"[Gmail]/Trash"')
+                    imap.uid("STORE", batch, "+FLAGS", r"(\Deleted)")
+                    imap.expunge()
+            print(f"  🗑️  Đã chuyển {len(uids)} email cũ hơn {retention_days} ngày vào Thùng rác")
+    except Exception as e:
+        print(f"  ⚠️  Dọn email cũ thất bại (không ảnh hưởng bản tin): {e}")
 
 
 # ─── Dedup giữa các lần chạy ──────────────────────────────────────────────────
