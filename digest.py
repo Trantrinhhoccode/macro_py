@@ -1476,6 +1476,26 @@ _IMAP_MONTHS = ("", "Jan", "Feb", "Mar", "Apr", "May", "Jun",
                 "Jul", "Aug", "Sep", "Oct", "Nov", "Dec")
 
 
+def _find_imap_mailbox(imap: imaplib.IMAP4_SSL, special_attr: str) -> str | None:
+    """Tìm tên thư mục IMAP theo thuộc tính RFC 6154 (\\All, \\Trash) — chạy đúng mọi ngôn ngữ Gmail."""
+    status, lines = imap.list()
+    if status != "OK" or not lines:
+        return None
+    for raw in lines:
+        if not isinstance(raw, bytes):
+            continue
+        line = raw.decode("utf-8", errors="ignore")
+        m = re.match(r'^\(([^)]*)\)\s+"[^"]*"\s+(.+)$', line)
+        if not m:
+            continue
+        attrs, name = m.group(1), m.group(2).strip()
+        if special_attr in attrs.split():
+            if not (name.startswith('"') and name.endswith('"')):
+                name = f'"{name}"'
+            return name
+    return None
+
+
 def cleanup_old_emails(retention_days: int = EMAIL_RETENTION_DAYS) -> None:
     """Chuyển các email TApro cũ hơn retention_days ngày vào Thùng rác qua Gmail IMAP."""
     if retention_days <= 0 or not (EMAIL_SENDER and EMAIL_PASSWORD):
@@ -1483,33 +1503,50 @@ def cleanup_old_emails(retention_days: int = EMAIL_RETENTION_DAYS) -> None:
     cutoff = now_vn() - timedelta(days=retention_days)
     imap_date = f"{cutoff.day:02d}-{_IMAP_MONTHS[cutoff.month]}-{cutoff.year}"
     try:
-        with imaplib.IMAP4_SSL("imap.gmail.com", 993, timeout=20) as imap:
+        with imaplib.IMAP4_SSL("imap.gmail.com", 993, timeout=25) as imap:
             imap.login(EMAIL_SENDER, EMAIL_PASSWORD)
-            # Ưu tiên All Mail để dọn cả Inbox lẫn Sent; fallback về INBOX nếu không có
-            status, _ = imap.select('"[Gmail]/All Mail"')
+            all_mail = _find_imap_mailbox(imap, r"\All") or '"[Gmail]/All Mail"'
+            trash_box = _find_imap_mailbox(imap, r"\Trash") or '"[Gmail]/Trash"'
+
+            selected_box = all_mail
+            status, _ = imap.select(selected_box)
             if status != "OK":
-                status, _ = imap.select("INBOX")
+                selected_box = "INBOX"
+                status, _ = imap.select(selected_box)
             if status != "OK":
+                print(f"  ⚠️  Không mở được mailbox để dọn email cũ ({all_mail} / INBOX)")
                 return
 
-            criteria = f'(BEFORE {imap_date} FROM "{EMAIL_SENDER}" SUBJECT "TApro")'
-            status, data = imap.uid("SEARCH", None, criteria)
-            if status != "OK" or not data or not data[0]:
+            # Ưu tiên X-GM-RAW (khớp chính xác tiêu đề tiếng Việt/emoji như thanh tìm kiếm Gmail)
+            raw_query = f'"from:{EMAIL_SENDER} subject:TApro older_than:{retention_days}d -in:trash"'
+            status, data = imap.uid("SEARCH", None, "X-GM-RAW", raw_query)
+            if status != "OK":
+                status, data = imap.uid(
+                    "SEARCH", None, "BEFORE", imap_date,
+                    "FROM", f'"{EMAIL_SENDER}"', "SUBJECT", '"TApro"',
+                )
+            if status != "OK":
+                print("  ⚠️  Tìm kiếm email cũ qua IMAP thất bại")
                 return
 
-            uids = data[0].split()
+            uids = data[0].split() if (data and data[0]) else []
             if not uids:
+                print(f"  ℹ️  Không có email TApro nào cũ hơn {retention_days} ngày cần dọn ({selected_box})")
                 return
 
-            # Xử lý theo lô 100 UID để tránh vượt giới hạn độ dài lệnh IMAP
+            moved = 0
             for i in range(0, len(uids), 100):
                 batch = b",".join(uids[i:i + 100])
-                st, _ = imap.uid("STORE", batch, "+X-GM-LABELS", r"(\Trash)")
+                st, _ = imap.uid("MOVE", batch, trash_box)
                 if st != "OK":
-                    imap.uid("COPY", batch, '"[Gmail]/Trash"')
-                    imap.uid("STORE", batch, "+FLAGS", r"(\Deleted)")
-                    imap.expunge()
-            print(f"  🗑️  Đã chuyển {len(uids)} email cũ hơn {retention_days} ngày vào Thùng rác")
+                    st_cp, _ = imap.uid("COPY", batch, trash_box)
+                    if st_cp == "OK":
+                        imap.uid("STORE", batch, "+FLAGS", r"(\Deleted)")
+                        imap.expunge()
+                        st = "OK"
+                if st == "OK":
+                    moved += len(uids[i:i + 100])
+            print(f"  🗑️  Đã chuyển {moved}/{len(uids)} email cũ hơn {retention_days} ngày vào {trash_box}")
     except Exception as e:
         print(f"  ⚠️  Dọn email cũ thất bại (không ảnh hưởng bản tin): {e}")
 
