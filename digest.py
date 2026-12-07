@@ -47,11 +47,66 @@ def _gemini_wait():
 # ─── Config (đọc từ env / GitHub Secrets) ────────────────────────────────────
 GEMINI_KEY   = os.environ["GEMINI_API_KEY"]
 GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-3.5-flash-lite")
+GEMINI_FALLBACK_MODEL = os.getenv("GEMINI_FALLBACK_MODEL", "gemini-3.1-flash-lite")
 EMAIL_SENDER   = os.getenv("EMAIL_SENDER", "")
 EMAIL_PASSWORD = os.getenv("EMAIL_APP_PASSWORD", "")
 EMAIL_RECIPIENT = os.getenv("EMAIL_RECIPIENT", "")
 EMAIL_RETENTION_DAYS = int(os.getenv("EMAIL_RETENTION_DAYS", "30"))
 MIN_SCORE    = int(os.getenv("MIN_SCORE", "7"))
+
+_GEMINI_503_STREAK = 0
+_GEMINI_USE_FALLBACK = False
+
+
+def _gemini_models_order() -> list[str]:
+    """Trả về thứ tự model gọi API; nếu model chính liên tục 503 thì ưu tiên fallback ngay."""
+    models: list[str] = []
+    if _GEMINI_USE_FALLBACK and GEMINI_FALLBACK_MODEL and GEMINI_FALLBACK_MODEL != GEMINI_MODEL:
+        models.append(GEMINI_FALLBACK_MODEL)
+        models.append(GEMINI_MODEL)
+    else:
+        models.append(GEMINI_MODEL)
+        if GEMINI_FALLBACK_MODEL and GEMINI_FALLBACK_MODEL != GEMINI_MODEL:
+            models.append(GEMINI_FALLBACK_MODEL)
+    return models
+
+
+def _gemini_generate(payload: dict, timeout: int = 90, label: str = "gemini",
+                     retries_per_model: int = 2, wait_base: int = 20) -> str:
+    """Gọi Gemini generateContent có rate limit và tự động fallback sang GEMINI_FALLBACK_MODEL khi gặp 503/429."""
+    global _GEMINI_503_STREAK, _GEMINI_USE_FALLBACK
+    last_err = ""
+    for model in _gemini_models_order():
+        url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
+        for attempt in range(retries_per_model):
+            try:
+                _gemini_wait()
+                r = requests.post(url, json=payload, params={"key": GEMINI_KEY}, timeout=timeout)
+                if r.status_code in (429, 500, 502, 503, 504):
+                    last_err = f"{model} HTTP {r.status_code}: {r.text[:160]}"
+                    if r.status_code == 503 and model == GEMINI_MODEL:
+                        with _GEMINI_LOCK:
+                            _GEMINI_503_STREAK += 1
+                            if _GEMINI_503_STREAK >= 2 and GEMINI_FALLBACK_MODEL and not _GEMINI_USE_FALLBACK:
+                                _GEMINI_USE_FALLBACK = True
+                                print(f"  ⚠️  {GEMINI_MODEL} đang quá tải (HTTP 503) → tự chuyển sang {GEMINI_FALLBACK_MODEL}")
+                                break  # chuyển ngay sang fallback model
+                    wait = wait_base * (attempt + 1)
+                    if label != "score":
+                        print(f"  {label} ({model}) HTTP {r.status_code} — chờ {wait}s (lần {attempt+1}/{retries_per_model})...")
+                    time.sleep(wait)
+                    continue
+                if r.status_code >= 400:
+                    last_err = f"{model} HTTP {r.status_code}: {r.text[:160]}"
+                r.raise_for_status()
+                if model == GEMINI_MODEL:
+                    with _GEMINI_LOCK:
+                        _GEMINI_503_STREAK = 0
+                return r.json()["candidates"][0]["content"]["parts"][0]["text"]
+            except Exception as e:
+                last_err = f"{model} {repr(e)}"
+                time.sleep(2)
+    raise RuntimeError(f"{label}: Gemini thất bại ({last_err})")
 
 WEEKLY_CTCK_KEY = "_last_weekly_ctck_sent_at_"
 WEEKLY_CTCK_CRON = "0 0 * * 0"  # 07:00 Chủ nhật giờ Việt Nam
@@ -579,26 +634,18 @@ def score_bloomberg(art: dict) -> dict | None:
     prompt = _BLOOMBERG_SCORE_PROMPT.format(
         title=art["title"], desc=art["description"][:300]
     )
-    url = f"https://generativelanguage.googleapis.com/v1beta/models/{GEMINI_MODEL}:generateContent"
     payload = {"contents": [{"parts": [{"text": prompt}]}],
-               "generationConfig": {"temperature": 0.1, "maxOutputTokens": 150}}
-    for attempt in range(3):
-        try:
-            _gemini_wait()
-            r = requests.post(url, json=payload, params={"key": GEMINI_KEY}, timeout=20)
-            if r.status_code == 429:
-                time.sleep(20 * (attempt + 1))
-                continue
-            r.raise_for_status()
-            text = r.json()["candidates"][0]["content"]["parts"][0]["text"]
-            text = re.sub(r"```(?:json)?", "", text).replace("```", "").strip()
-            m = re.search(r"\{.*\}", text, re.DOTALL)
-            if m:
-                s = json.loads(m.group())
-                s["total"] = sum(s.get(k, 0) for k in ("insight", "human_relevance", "timeless_value"))
-                return s
-        except Exception:
-            time.sleep(2)
+               "generationConfig": {"temperature": 0.1, "maxOutputTokens": 250}}
+    try:
+        text = _gemini_generate(payload, timeout=25, label="score", retries_per_model=2, wait_base=10)
+        text = re.sub(r"```(?:json)?", "", text).replace("```", "").strip()
+        m = re.search(r"\{.*\}", text, re.DOTALL)
+        if m:
+            s = json.loads(m.group())
+            s["total"] = sum(s.get(k, 0) for k in ("insight", "human_relevance", "timeless_value"))
+            return s
+    except Exception:
+        pass
     return None
 
 
@@ -666,33 +713,20 @@ CHỈ trả về JSON:
 
 def score(art: dict) -> dict | None:
     prompt = SCORE_PROMPT.format(title=art["title"], content=art["content_first_500"])
-    url = f"https://generativelanguage.googleapis.com/v1beta/models/{GEMINI_MODEL}:generateContent"
     payload = {"contents": [{"parts": [{"text": prompt}]}],
-               "generationConfig": {"temperature": 0.1, "maxOutputTokens": 300}}
+               "generationConfig": {"temperature": 0.1, "maxOutputTokens": 450}}
     last_error = ""
-    for attempt in range(3):
-        try:
-            _gemini_wait()   # global rate limiter: tối đa 1 req/4.1s
-            r = requests.post(url, json=payload, params={"key": GEMINI_KEY}, timeout=20)
-            if r.status_code == 429:
-                last_error = "HTTP 429 rate limit"
-                time.sleep(20 * (attempt + 1))   # 20s, 40s, 60s
-                continue
-            if r.status_code >= 400:
-                last_error = f"HTTP {r.status_code}: {r.text[:180]}"
-            r.raise_for_status()
-            text = r.json()["candidates"][0]["content"]["parts"][0]["text"]
-            text = re.sub(r"```(?:json)?", "", text).replace("```", "").strip()
-            m = re.search(r"\{.*\}", text, re.DOTALL)
-            if m:
-                s = json.loads(m.group())
-                s["total"] = sum(s.get(k, 0) for k in ("depth", "impact", "novelty", "actionable"))
-                return s
-            last_error = f"không parse được JSON: {text[:180]}"
-        except Exception as e:
-            if not last_error:
-                last_error = repr(e)
-            time.sleep(2)
+    try:
+        text = _gemini_generate(payload, timeout=25, label="score", retries_per_model=2, wait_base=10)
+        text = re.sub(r"```(?:json)?", "", text).replace("```", "").strip()
+        m = re.search(r"\{.*\}", text, re.DOTALL)
+        if m:
+            s = json.loads(m.group())
+            s["total"] = sum(s.get(k, 0) for k in ("depth", "impact", "novelty", "actionable"))
+            return s
+        last_error = f"không parse được JSON: {text[:180]}"
+    except Exception as e:
+        last_error = str(e)[:220]
     print(f"  ⚠️  Score fail: {art.get('source', '?')} | {art.get('title', '')[:90]} | {last_error}")
     return None
 
@@ -784,25 +818,14 @@ CẤU TRÚC OUTPUT:
 - **[Tên ngành/cổ phiếu]:** [...]
 - **[Tên ngành/cổ phiếu]:** [...]"""
 
-    url = f"https://generativelanguage.googleapis.com/v1beta/models/{GEMINI_MODEL}:generateContent"
     payload = {"contents": [{"parts": [{"text": prompt}]}],
                "generationConfig": {"temperature": 0.3, "maxOutputTokens": 4000}}
 
-    # Dùng global rate limiter — đảm bảo không gọi quá 15 RPM
-    for attempt in range(3):
-        _gemini_wait()
-        r = requests.post(url, json=payload, params={"key": GEMINI_KEY}, timeout=90)
-        if r.status_code in (429, 500, 502, 503, 504):
-            wait = 30 * (attempt + 1)
-            print(f"  build_digest HTTP {r.status_code} — chờ {wait}s (lần {attempt+1}/3)...")
-            time.sleep(wait)
-            continue
-        r.raise_for_status()
-        break
-    else:
-        raise RuntimeError(f"build_digest: Gemini vẫn lỗi HTTP {r.status_code} sau 3 lần thử")
-
-    text = r.json()["candidates"][0]["content"]["parts"][0]["text"]
+    try:
+        text = _gemini_generate(payload, timeout=90, label="build_digest", retries_per_model=3, wait_base=20)
+    except Exception as e:
+        print(f"  ⚠️  {e} → dùng bản tin rút gọn từ các bài top")
+        return build_fallback_digest(articles, MIN_SCORE)
 
     # Thay thế marker {{LINK_N}} bằng URL đúng của bài N
     # (Gemini chỉ đặt marker, không tự chọn URL → tránh gắn nhầm link)
@@ -953,24 +976,10 @@ Nguồn: {{{{LINK_1}}}}, {{{{LINK_2}}}}
 ...
 """
 
-    url = f"https://generativelanguage.googleapis.com/v1beta/models/{GEMINI_MODEL}:generateContent"
     payload = {"contents": [{"parts": [{"text": prompt}]}],
                "generationConfig": {"temperature": 0.35, "maxOutputTokens": 1800}}
 
-    for attempt in range(3):
-        _gemini_wait()
-        r = requests.post(url, json=payload, params={"key": GEMINI_KEY}, timeout=90)
-        if r.status_code in (429, 500, 502, 503, 504):
-            wait = 30 * (attempt + 1)
-            print(f"  insight HTTP {r.status_code} — chờ {wait}s (lần {attempt+1}/3)...")
-            time.sleep(wait)
-            continue
-        r.raise_for_status()
-        break
-    else:
-        raise RuntimeError(f"insight: Gemini vẫn lỗi HTTP {r.status_code} sau 3 lần thử")
-
-    text = r.json()["candidates"][0]["content"]["parts"][0]["text"]
+    text = _gemini_generate(payload, timeout=90, label="insight", retries_per_model=3, wait_base=20)
     for i, article_url in url_map.items():
         text = text.replace(f"{{{{LINK_{i}}}}}", f"[nguồn {i}]({article_url})")
     text = re.sub(r"\{\{LINK_\d+\}\}", "", text)
@@ -1217,22 +1226,11 @@ def _ctck_report_blocks(reports: list[dict]) -> str:
 
 
 def gemini_text(prompt: str, max_output_tokens: int, label: str, temperature: float = 0.25) -> str:
-    url = f"https://generativelanguage.googleapis.com/v1beta/models/{GEMINI_MODEL}:generateContent"
     payload = {
         "contents": [{"parts": [{"text": prompt}]}],
         "generationConfig": {"temperature": temperature, "maxOutputTokens": max_output_tokens},
     }
-    for attempt in range(3):
-        _gemini_wait()
-        r = requests.post(url, json=payload, params={"key": GEMINI_KEY}, timeout=180)
-        if r.status_code in (429, 500, 502, 503, 504):
-            wait = 30 * (attempt + 1)
-            print(f"  {label} HTTP {r.status_code} — chờ {wait}s (lần {attempt+1}/3)...")
-            time.sleep(wait)
-            continue
-        r.raise_for_status()
-        return r.json()["candidates"][0]["content"]["parts"][0]["text"].strip()
-    raise RuntimeError(f"{label}: Gemini vẫn lỗi HTTP {r.status_code} sau 3 lần thử")
+    return _gemini_generate(payload, timeout=180, label=label, retries_per_model=3, wait_base=20).strip()
 
 
 def build_ctck_macro_section(reports: list[dict]) -> str:
