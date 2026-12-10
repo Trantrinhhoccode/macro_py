@@ -483,16 +483,8 @@ def collect_investing_rss() -> list[dict]:
 
 
 # ─── Tier 2: fetch + filter ────────────────────────────────────────────────────
-# ─── Bloomberg via official RSS feeds ────────────────────────────────────────
-_BLOOMBERG_RSS_FEEDS = [
-    "https://feeds.bloomberg.com/markets/news.rss",
-    "https://feeds.bloomberg.com/economics/news.rss",
-    "https://feeds.bloomberg.com/politics/news.rss",
-    "https://feeds.bloomberg.com/bview/news.rss",      # Bloomberg Opinion
-]
-_BLOOMBERG_MAX_AGE_HOURS = 24   # chỉ lấy Bloomberg trong 24h — giảm Gemini calls
-_BLOOMBERG_PER_FEED      = 5    # lấy tối đa 5 bài mới nhất mỗi feed (feed đã sorted mới→cũ)
-_BLOOMBERG_SCORE_PROMPT = """Chấm điểm bài báo Bloomberg cho nhà đầu tư chứng khoán Việt Nam.
+# ─── Headline scorer (dùng cho nguồn RSS chỉ có tiêu đề như Investing.com) ───
+_HEADLINE_SCORE_PROMPT = """Chấm điểm tin tức quốc tế cho nhà đầu tư chứng khoán Việt Nam.
 TIÊU ĐỀ: {title}
 MÔ TẢ: {desc}
 
@@ -510,129 +502,10 @@ CHỈ trả về JSON:
 {{"insight":N,"human_relevance":N,"timeless_value":N,"topic":"Kinh tế|Vĩ mô|Chính trị|Triết học|Tâm lý|Giáo dục|Văn hóa|Xã hội|AI|Thị trường|Khác","summary":"1 câu tóm tắt tiếng Việt, nhấn vào góc nhìn đáng đọc"}}"""
 
 
-def collect_bloomberg() -> list[dict]:
-    """Lấy Bloomberg headlines qua official RSS feeds — trả về link bloomberg.com thật."""
-    from email.utils import parsedate_to_datetime
-    seen: set[str] = set()
-    articles: list[dict] = []
-
-    for feed_url in _BLOOMBERG_RSS_FEEDS:
-        xml = fetch(feed_url)
-        if not xml:
-            continue
-        feed_count = 0
-        for item in re.findall(r"<item>(.*?)</item>", xml, re.DOTALL):
-            if feed_count >= _BLOOMBERG_PER_FEED:
-                break
-            tm = re.search(r"<title><!\[CDATA\[(.*?)\]\]></title>", item) or \
-                 re.search(r"<title>(.*?)</title>", item)
-            dm = re.search(r"<description><!\[CDATA\[(.*?)\]\]></description>", item) or \
-                 re.search(r"<description>(.*?)</description>", item)
-            lm = re.search(r"<link>(https?://[^<]+)</link>", item) or \
-                 re.search(r"<guid[^>]*>(https?://[^<]+)</guid>", item)
-            pm = re.search(r"<pubDate>(.*?)</pubDate>", item)
-
-            if not (tm and lm):
-                continue
-            url = lm.group(1).strip()
-            if url in seen:
-                continue
-            # Bỏ video clips — chỉ lấy bài viết
-            if "/news/videos/" in url:
-                continue
-            seen.add(url)
-
-            title = re.sub(r"<!\[CDATA\[|\]\]>", "", tm.group(1)).strip()
-            desc  = re.sub(r"<[^>]+>", "", dm.group(1)).strip() if dm else ""
-            desc  = re.sub(r"<!\[CDATA\[|\]\]>", "", desc).strip()
-            pub   = pm.group(1).strip() if pm else ""
-
-            # Lọc bài quá cũ
-            if pub:
-                try:
-                    pub_dt = parsedate_to_datetime(pub)
-                    age_h = (datetime.now(timezone.utc) - pub_dt.astimezone(timezone.utc)).total_seconds() / 3600
-                    if age_h > _BLOOMBERG_MAX_AGE_HOURS:
-                        continue
-                except Exception:
-                    pass
-
-            articles.append({"title": title, "description": desc, "url": url, "pub_date": pub})
-            feed_count += 1
-    return articles
-
-
-
-
-def collect_project_syndicate() -> list[dict]:
-    """Lấy 3-5 bài nổi bật từ homepage Project Syndicate (section đầu tiên — editorial picks).
-    Dùng og:description làm description cho Gemini scoring (PS paywall chặn sau đoạn đầu)."""
-    PS_BASE = "https://www.project-syndicate.org"
-    html_home = fetch(PS_BASE)
-    if not html_home:
-        return []
-
-    # Lấy tất cả link /commentary/ theo thứ tự xuất hiện trên homepage (editorial picks đầu tiên)
-    seen_slugs: set[str] = set()
-    ordered_paths: list[str] = []
-    for path in re.findall(r'href="(/commentary/[a-z0-9][a-z0-9\-]*(?:/[a-z]{2})?)"', html_home):
-        # Chuẩn hoá: bỏ phần /en hoặc /vi ở cuối nếu có
-        slug = re.sub(r"/[a-z]{2}$", "", path)
-        if slug not in seen_slugs:
-            seen_slugs.add(slug)
-            ordered_paths.append(slug)
-        if len(ordered_paths) >= 5:
-            break
-
-    articles: list[dict] = []
-    for path in ordered_paths:
-        url = PS_BASE + path
-        html_art = fetch(url)
-        if not html_art:
-            continue
-
-        # Lấy tiêu đề từ <title> hoặc <h1>
-        title = ""
-        m_title = re.search(r'<meta property="og:title"[^>]+content="([^"]+)"', html_art)
-        if m_title:
-            title = m_title.group(1).strip()
-        if not title:
-            m_h1 = re.search(r"<h1[^>]*>(.*?)</h1>", html_art, re.DOTALL)
-            if m_h1:
-                title = re.sub(r"<[^>]+>", "", m_h1.group(1)).strip()
-        if not title:
-            m_t = re.search(r"<title[^>]*>([^<]+)</title>", html_art)
-            if m_t:
-                title = m_t.group(1).split("|")[0].strip()
-        if not title:
-            continue
-
-        # Lấy description từ og:description (intro paragraph — đủ cho Gemini scoring)
-        desc = ""
-        m_desc = re.search(r'<meta property="og:description"[^>]+content="([^"]+)"', html_art)
-        if m_desc:
-            desc = m_desc.group(1).strip()
-
-        # Lấy ngày đăng từ meta
-        pub = ""
-        m_pub = re.search(r'"datePublished"\s*:\s*"([^"]+)"', html_art[:15000])
-        if m_pub:
-            pub = m_pub.group(1)
-
-        articles.append({
-            "title": title,
-            "description": desc,
-            "url": url,
-            "pub_date": pub,
-        })
-
-    return articles
-
-
-def score_bloomberg(art: dict) -> dict | None:
-    """Score Bloomberg/Project Syndicate article dựa trên title + description."""
-    prompt = _BLOOMBERG_SCORE_PROMPT.format(
-        title=art["title"], desc=art["description"][:300]
+def score_headline(art: dict) -> dict | None:
+    """Score tin RSS quốc tế dựa trên title + description."""
+    prompt = _HEADLINE_SCORE_PROMPT.format(
+        title=art["title"], desc=art.get("description", "")[:300]
     )
     payload = {"contents": [{"parts": [{"text": prompt}]}],
                "generationConfig": {"temperature": 0.1, "maxOutputTokens": 250}}
@@ -1732,74 +1605,6 @@ def main():
         else:
             digest += ref_block  # fallback: nếu không tìm thấy thì append cuối
 
-    # Bloomberg Highlights — score bằng title + description theo tiêu chí góc nhìn/độ sâu
-    print("  Đang lấy Bloomberg highlights...")
-    bloomberg_top = []
-    try:
-        bloomberg_arts = collect_bloomberg()
-        print(f"    → {len(bloomberg_arts)} bài từ Bloomberg RSS (markets/economics/politics/opinion)")
-        bloomberg_scored = []
-        for a in bloomberg_arts:   # score toàn bộ bài
-            s = score_bloomberg(a)
-            if s and s["total"] >= 6:   # ngưỡng 6/9 (insight + human_relevance + timeless_value)
-                bloomberg_scored.append({**a, "score": s})
-        bloomberg_scored.sort(key=lambda x: -x["score"]["total"])
-        bloomberg_top = bloomberg_scored[:5]
-
-        if bloomberg_top:
-            blm_lines = ["\n\n🌐 **BLOOMBERG HIGHLIGHTS**\n"]
-            for a in bloomberg_top:
-                summary = a["score"].get("summary", "").strip()
-                is_opinion = "/opinion/" in a["url"]
-                topic = a["score"].get("topic", "").strip()
-                label = "Opinion" if is_opinion else "Bloomberg"
-                if topic:
-                    label = f"{label} · {topic}"
-                archive_url = f"https://archive.ph/newest/{a['url']}"
-                blm_lines.append(
-                    f"• **{a['title']}**  _{label}_\n"
-                    f"  {summary}\n"
-                    f"  [archive.ph]({archive_url})\n"
-                )
-            digest += "\n".join(blm_lines)
-            print(f"  Bloomberg: {len(bloomberg_top)} bài highlights ({sum(1 for a in bloomberg_top if '/opinion/' in a['url'])} opinion)")
-        else:
-            print("  Bloomberg: không có bài nào đủ điểm")
-    except Exception as e:
-        print(f"  ⚠️  Bloomberg lỗi: {e}")
-
-    # Project Syndicate — opinion từ economists/thought leaders
-    print("  Đang lấy Project Syndicate...")
-    ps_top = []
-    try:
-        ps_arts = collect_project_syndicate()
-        print(f"    → {len(ps_arts)} bài từ Project Syndicate homepage (editorial picks)")
-        ps_scored = []
-        for a in ps_arts:
-            s = score_bloomberg(a)   # dùng chung prompt score
-            if s and s["total"] >= 6:
-                ps_scored.append({**a, "score": s})
-        ps_scored.sort(key=lambda x: -x["score"]["total"])
-        ps_top = ps_scored[:3]
-        if ps_top:
-            ps_lines = ["\n\n🧠 **PROJECT SYNDICATE**\n"]
-            for a in ps_top:
-                summary = a["score"].get("summary", "").strip()
-                archive_url = f"https://archive.ph/newest/{a['url']}"
-                ps_lines.append(
-                    f"• **{a['title']}**\n"
-                    f"  {summary}\n"
-                    f"  [archive.ph]({archive_url})\n"
-                )
-            digest += "\n".join(ps_lines)
-            print(f"  Project Syndicate: {len(ps_top)} bài highlights")
-        else:
-            ps_top = []
-            print("  Project Syndicate: không có bài nào đủ điểm")
-    except Exception as e:
-        ps_top = []
-        print(f"  ⚠️  Project Syndicate lỗi: {e}")
-
     # Investing.com RSS — headlines kinh tế & thị trường (link gốc vì trang chi tiết chặn HTTP 403)
     print("  Đang lấy Investing.com RSS...")
     inv_top = []
@@ -1808,7 +1613,7 @@ def main():
         print(f"    → {len(inv_arts)} bài từ Investing.com RSS (economy/stock-market)")
         inv_scored = []
         for a in inv_arts:
-            s = score_bloomberg(a)
+            s = score_headline(a)
             if s and s["total"] >= 6:
                 inv_scored.append({**a, "score": s})
         inv_scored.sort(key=lambda x: -x["score"]["total"])
@@ -1838,7 +1643,7 @@ def main():
         try:
             insight_articles = collect_recent_articles_for_insight(
                 sent,
-                top + refs + bloomberg_top + ps_top + inv_top,
+                top + refs + inv_top,
             )
             print(f"    → {len(insight_articles)} bài cho insight 24h")
             insight_section = build_insight_section(insight_articles)
