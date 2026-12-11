@@ -1439,13 +1439,16 @@ def render_kpi_cards_html(block: dict) -> str:
         rows_html.append("<tr>" + "".join(tds) + "</tr>")
 
     source_html = f'<div style="font-size:11.5px;color:#6c7f7b;padding:4px 18px 14px;">{source}</div>' if source else ""
+    hero_label_html = f'<div style="font-size:12.5px;color:#d6ebe6;margin-bottom:2px;">{hero_label}</div>' if hero_label else ""
+    hero_value_html = f'<div style="font-size:24px;font-weight:800;color:#f4d06f;line-height:1.15;">{hero_value}</div>' if hero_value else ""
+    hero_sub_html = f'<div style="font-size:12px;color:#d6ebe6;margin-top:3px;">{hero_sub}</div>' if hero_sub else ""
+    hero_block = hero_label_html + hero_value_html + hero_sub_html
+
     if bullets_html:
         banner_grid = f"""<table width="100%" cellpadding="0" cellspacing="0" border="0">
       <tr>
         <td width="46%" valign="top" style="padding-right:12px;">
-          {f'<div style="font-size:12.5px;color:#d6ebe6;margin-bottom:2px;">{hero_label}</div>' if hero_label else ''}
-          {f'<div style="font-size:24px;font-weight:800;color:#f4d06f;line-height:1.15;">{hero_value}</div>' if hero_value else ''}
-          {f'<div style="font-size:12px;color:#d6ebe6;margin-top:3px;">{hero_sub}</div>' if hero_sub else ''}
+          {hero_block}
         </td>
         <td width="54%" valign="top" style="border-left:1px solid rgba(255,255,255,0.22);padding-left:14px;">
           {bullets_html}
@@ -1453,17 +1456,16 @@ def render_kpi_cards_html(block: dict) -> str:
       </tr>
     </table>"""
     else:
-        banner_grid = (
-            f'{f"<div style=\"font-size:12.5px;color:#d6ebe6;margin-bottom:2px;\">{hero_label}</div>" if hero_label else ""}'
-            f'{f"<div style=\"font-size:24px;font-weight:800;color:#f4d06f;line-height:1.15;\">{hero_value}</div>" if hero_value else ""}'
-            f'{f"<div style=\"font-size:12px;color:#d6ebe6;margin-top:3px;\">{hero_sub}</div>" if hero_sub else ""}'
-        )
+        banner_grid = hero_block
+
+    kicker_html = f'<div style="font-size:11px;letter-spacing:0.8px;text-transform:uppercase;color:#e9d88f;font-weight:700;margin-bottom:4px;">{kicker}</div>' if kicker else ""
+    title_html = f'<div style="font-size:21px;font-weight:800;line-height:1.25;margin-bottom:12px;color:#ffffff;">{title}</div>' if title else ""
 
     return f"""
 <div style="margin:18px 0 22px;border-radius:12px;overflow:hidden;border:1px solid #d5e3df;background:#f2f8f6;">
   <div style="background:#46736c;padding:18px 20px;color:#ffffff;">
-    {f'<div style="font-size:11px;letter-spacing:0.8px;text-transform:uppercase;color:#e9d88f;font-weight:700;margin-bottom:4px;">{kicker}</div>' if kicker else ''}
-    {f'<div style="font-size:21px;font-weight:800;line-height:1.25;margin-bottom:12px;color:#ffffff;">{title}</div>' if title else ''}
+    {kicker_html}
+    {title_html}
     {banner_grid}
   </div>
   <div style="padding:14px 13px 10px;">
