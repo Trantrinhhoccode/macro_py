@@ -2,14 +2,17 @@
 TApro Daily Digest — chạy độc lập, không cần DB.
 Crawl tin → Gemini score → Tạo bản tin → Gửi Email.
 """
+import base64
 import difflib
 import gzip
+import html as html_lib
 import imaplib
 import io
 import json
 import os
 import re
 import smtplib
+import textwrap
 import threading
 import time
 import urllib.request
@@ -23,6 +26,7 @@ VN_TZ = timezone(timedelta(hours=7))   # UTC+7, dùng thống nhất thay cho no
 def now_vn() -> datetime:
     """Trả về datetime hiện tại theo giờ Việt Nam (UTC+7), chạy đúng cả local lẫn GitHub Actions."""
     return datetime.now(VN_TZ)
+from email.mime.image import MIMEImage
 from email.mime.multipart import MIMEMultipart
 from email.mime.text import MIMEText
 from html.parser import HTMLParser
@@ -1250,7 +1254,7 @@ def run_weekly_ctck_digest(sent: dict, thread_id: str) -> None:
     print(f"  ✅ Gửi xong CTCK cuối tuần! Tổng: {time.time()-t0:.1f}s")
 
 
-# ─── Markdown → HTML (dùng cho email) ───────────────────────────────────────
+# ─── Markdown → HTML + Dynamic Visual Blocks (dùng cho email) ────────────────
 def md_to_html(text: str) -> str:
     text = text.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
     text = re.sub(r"\[([^\]]+)\]\(([^)]+)\)",
@@ -1259,6 +1263,469 @@ def md_to_html(text: str) -> str:
     text = re.sub(r"(?<![*\w])\*([^*\n][^*\n]*?)\*(?![*\w])", r"<b>\1</b>", text)
     text = re.sub(r"^[ \t]*\*[ \t]+", "•  ", text, flags=re.MULTILINE)
     return text
+
+
+def build_visual_blocks(articles: list[dict]) -> list[dict]:
+    """Gọi riêng 1 request Gemini JSON để tự chọn dạng trực quan phù hợp theo từng bài/nhóm tin:
+    kpi_cards (kiểu Infographic thẻ KPI), table (bảng so sánh), bar_chart / line_chart (kiểu Bloomberg)."""
+    if not articles:
+        return []
+
+    url_map = {i: a["url"] for i, a in enumerate(articles, 1)}
+    articles_text = ""
+    for i, a in enumerate(articles, 1):
+        content = (a.get("content_first_500") or "")[:2500]
+        articles_text += (
+            f"--- BÀI {i} ---\n"
+            f"Tiêu đề: {a['title']}\n"
+            f"Nguồn: {a['source']}\n"
+            f"Nội dung: {content}\n\n"
+        )
+
+    today = now_vn().strftime("%d/%m/%Y")
+    prompt = f"""Bạn là biên tập viên dữ liệu tài chính (phong cách VnExpress Infographic & Bloomberg Charts).
+Dưới đây là {len(articles)} bài báo ngày {today}:
+
+{articles_text}
+
+NHIỆM VỤ: Trích xuất tối đa 4 khối trực quan (visual blocks) giàu số liệu nhất từ các bài trên.
+QUY TẮC BẮT BUỘC:
+1. TUYỆT ĐỐI CHỈ DÙNG SỐ LIỆU CÓ THẬT TRONG BÀI BÁO — KHÔNG BAO GIỜ tự bịa hay ước đoán số.
+2. TỰ CHỌN ĐÚNG LOẠI TRỰC QUAN theo bản chất dữ liệu (không cứng nhắc):
+   - "kpi_cards": dùng khi có 1 chủ đề lớn kèm 4–9 chỉ tiêu/con số nổi bật rời rạc (VD: mục tiêu kinh tế, kết quả FOMC + các chỉ số liên quan, tái cấu trúc ngành). Rất hợp đặt ở "placement": "top" làm tổng quan nhanh.
+   - "table": dùng khi có số liệu SO SÁNH đa chiều (Thực tế vs Kỳ trước vs Dự báo / Định giá thị trường, hoặc so sánh nhiều doanh nghiệp/ngành).
+   - "bar_chart" hoặc "line_chart": dùng khi có 3–8 điểm dữ liệu số cùng đơn vị (VD: lộ trình lãi suất qua các mốc thời gian, phân bổ số quan chức Fed theo số lần tăng lãi suất, lạm phát các tháng so với mục tiêu). Mảng "values" PHẢI là số thực (float/int), KHÔNG kèm chữ.
+   - Nếu bài thuần bình luận hoặc dưới 3 số liệu có ý nghĩa → BỎ QUA, không tạo khối.
+3. Gắn "placement":
+   - Dùng "top" cho 1–2 khối tổng quan quan trọng nhất (đặt ở đầu email).
+   - Dùng số thứ tự bài (integer 1..{len(articles)}) nếu khối đó minh họa trực tiếp cho 1 bài cụ thể.
+4. Viết tiếng Việt ngắn gọn, sắc nét, có đơn vị rõ ràng.
+
+TRẢ VỀ ĐÚNG JSON ARRAY theo schema:
+[
+  {{
+    "type": "kpi_cards",
+    "placement": "top",
+    "banner_kicker": "TIÊU ĐIỂM THỊ TRƯỜNG — {today}",
+    "banner_title": "Tiêu đề ngắn gọn (<= 8 từ)",
+    "hero_label": "Nhãn chỉ số tâm điểm",
+    "hero_value": "4,00–4,25%",
+    "hero_sub": "+25 bps · đồng thuận 12/12",
+    "banner_bullets": ["Ý chính 1 ngắn gọn", "Ý chính 2 ngắn gọn"],
+    "section_title": "Các chỉ tiêu chủ yếu",
+    "cards": [
+      {{"icon": "📈", "label": "Tên chỉ tiêu ngắn", "value": "3,8%", "note": "Mục tiêu 2,0%", "tone": "negative"}}
+    ],
+    "source": "Nguồn: Reuters, CNBC, CafeF"
+  }},
+  {{
+    "type": "table",
+    "placement": 1,
+    "title": "Tiêu đề bảng so sánh",
+    "subtitle": "Mô tả ngắn 1 dòng",
+    "columns": ["Chỉ tiêu", "Thực tế / Mới nhất", "Kỳ trước / Dự báo", "Chi tiết & Tín hiệu"],
+    "rows": [
+      ["...", "...", "...", "..."]
+    ],
+    "source": "Nguồn: ..."
+  }},
+  {{
+    "type": "bar_chart",
+    "placement": "top",
+    "title": "Tiêu đề biểu đồ kiểu Bloomberg",
+    "subtitle": "Tên chuỗi số liệu (đơn vị)",
+    "unit": "%",
+    "labels": ["Mốc 1", "Mốc 2", "Mốc 3", "Mốc 4"],
+    "values": [2.3, 2.4, 3.8, 2.4],
+    "highlight_index": 2,
+    "reference_line": {{"value": 2.0, "label": "Mục tiêu 2,0%"}},
+    "source": "Nguồn: ..."
+  }}
+]
+(Với "tone" trong cards: chỉ dùng "positive", "negative", hoặc "neutral". Có thể bỏ "reference_line" nếu không có mốc tham chiếu.)"""
+
+    payload = {
+        "contents": [{"parts": [{"text": prompt}]}],
+        "generationConfig": {
+            "temperature": 0.15,
+            "maxOutputTokens": 3500,
+            "responseMimeType": "application/json",
+        },
+    }
+    text = _gemini_generate(payload, timeout=90, label="visual_blocks", retries_per_model=2, wait_base=15)
+    text = re.sub(r"```(?:json)?", "", text).replace("```", "").strip()
+    m = re.search(r"\[.*\]", text, re.DOTALL)
+    if not m:
+        return []
+    raw_blocks = json.loads(m.group())
+    if not isinstance(raw_blocks, list):
+        return []
+
+    valid_types = {"kpi_cards", "table", "bar_chart", "line_chart"}
+    cleaned: list[dict] = []
+    for b in raw_blocks[:4]:
+        if not isinstance(b, dict) or b.get("type") not in valid_types:
+            continue
+        p = b.get("placement", "top")
+        if isinstance(p, int) and p in url_map:
+            b["article_url"] = url_map[p]
+        else:
+            b["placement"] = "top"
+        cleaned.append(b)
+    return cleaned
+
+
+def _esc(val: object) -> str:
+    return html_lib.escape(str(val or ""), quote=True)
+
+
+def _esc_bold(val: object) -> str:
+    """Escape HTML an toàn và chuyển **text** thành <b>text</b> (dùng trong ô bảng)."""
+    s = _esc(val)
+    return re.sub(r"\*\*(.+?)\*\*", r"<b>\1</b>", s)
+
+
+def render_kpi_cards_html(block: dict) -> str:
+    """Render khối Infographic Banner + Lưới thẻ KPI (phong cách VnExpress, chuẩn email HTML)."""
+    cards = block.get("cards") or []
+    if not cards:
+        return ""
+    kicker = _esc(block.get("banner_kicker", ""))
+    title = _esc(block.get("banner_title", ""))
+    hero_label = _esc(block.get("hero_label", ""))
+    hero_value = _esc(block.get("hero_value", ""))
+    hero_sub = _esc(block.get("hero_sub", ""))
+    bullets = block.get("banner_bullets") or []
+    section_title = _esc(block.get("section_title", "Các chỉ tiêu chủ yếu"))
+    source = _esc(block.get("source", ""))
+
+    bullets_html = "".join(
+        f'<div style="font-size:13px;color:#e6f2ef;line-height:1.55;margin-top:4px;">• {_esc(b)}</div>'
+        for b in bullets[:3]
+    )
+
+    tone_colors = {
+        "positive": "#15803d",
+        "negative": "#b91c1c",
+        "neutral":  "#526662",
+    }
+
+    cols = 2 if len(cards) in (2, 4) else 3
+    rows_html = []
+    for i in range(0, len(cards), cols):
+        chunk = cards[i:i + cols]
+        tds = []
+        width_pct = int(100 / cols)
+        for c in chunk:
+            icon = _esc(c.get("icon", "📊"))
+            label = _esc(c.get("label", ""))
+            value = _esc(c.get("value", ""))
+            note = _esc(c.get("note", ""))
+            tone_c = tone_colors.get(str(c.get("tone", "neutral")).lower(), "#526662")
+            note_html = f'<div style="font-size:11.5px;color:{tone_c};margin-top:4px;font-weight:500;">{note}</div>' if note else ""
+            val_str = str(c.get("value", "") or "")
+            val_size = "16px" if len(val_str) > 10 else ("17.5px" if len(val_str) > 7 else "19px")
+            tds.append(
+                f'<td width="{width_pct}%" valign="top" style="padding:5px;">'
+                f'<div style="background:#ffffff;border:1px solid #dbe7e3;border-radius:10px;padding:12px 13px;min-height:86px;">'
+                f'<div style="font-size:15px;line-height:1;margin-bottom:6px;">{icon}</div>'
+                f'<div style="font-size:12px;color:#4a5d59;line-height:1.35;margin-bottom:6px;">{label}</div>'
+                f'<div style="font-size:{val_size};font-weight:800;color:#1d3b35;line-height:1.2;word-break:break-word;">{value}</div>'
+                f'{note_html}'
+                f'</div></td>'
+            )
+        while len(tds) < cols:
+            tds.append(f'<td width="{width_pct}%" style="padding:5px;"></td>')
+        rows_html.append("<tr>" + "".join(tds) + "</tr>")
+
+    source_html = f'<div style="font-size:11.5px;color:#6c7f7b;padding:4px 18px 14px;">{source}</div>' if source else ""
+    if bullets_html:
+        banner_grid = f"""<table width="100%" cellpadding="0" cellspacing="0" border="0">
+      <tr>
+        <td width="46%" valign="top" style="padding-right:12px;">
+          {f'<div style="font-size:12.5px;color:#d6ebe6;margin-bottom:2px;">{hero_label}</div>' if hero_label else ''}
+          {f'<div style="font-size:24px;font-weight:800;color:#f4d06f;line-height:1.15;">{hero_value}</div>' if hero_value else ''}
+          {f'<div style="font-size:12px;color:#d6ebe6;margin-top:3px;">{hero_sub}</div>' if hero_sub else ''}
+        </td>
+        <td width="54%" valign="top" style="border-left:1px solid rgba(255,255,255,0.22);padding-left:14px;">
+          {bullets_html}
+        </td>
+      </tr>
+    </table>"""
+    else:
+        banner_grid = (
+            f'{f"<div style=\"font-size:12.5px;color:#d6ebe6;margin-bottom:2px;\">{hero_label}</div>" if hero_label else ""}'
+            f'{f"<div style=\"font-size:24px;font-weight:800;color:#f4d06f;line-height:1.15;\">{hero_value}</div>" if hero_value else ""}'
+            f'{f"<div style=\"font-size:12px;color:#d6ebe6;margin-top:3px;\">{hero_sub}</div>" if hero_sub else ""}'
+        )
+
+    return f"""
+<div style="margin:18px 0 22px;border-radius:12px;overflow:hidden;border:1px solid #d5e3df;background:#f2f8f6;">
+  <div style="background:#46736c;padding:18px 20px;color:#ffffff;">
+    {f'<div style="font-size:11px;letter-spacing:0.8px;text-transform:uppercase;color:#e9d88f;font-weight:700;margin-bottom:4px;">{kicker}</div>' if kicker else ''}
+    {f'<div style="font-size:21px;font-weight:800;line-height:1.25;margin-bottom:12px;color:#ffffff;">{title}</div>' if title else ''}
+    {banner_grid}
+  </div>
+  <div style="padding:14px 13px 10px;">
+    <div style="font-size:14px;font-weight:700;color:#1d3b35;padding:0 5px 6px;">{section_title}</div>
+    <table width="100%" cellpadding="0" cellspacing="0" border="0" style="border-collapse:collapse;">
+      {"".join(rows_html)}
+    </table>
+  </div>
+  {source_html}
+</div>"""
+
+
+def render_table_html(block: dict) -> str:
+    """Render bảng so sánh tài chính chuẩn email HTML."""
+    columns = block.get("columns") or []
+    rows = block.get("rows") or []
+    if not columns or not rows:
+        return ""
+    title = _esc(block.get("title", ""))
+    subtitle = _esc(block.get("subtitle", ""))
+    source = _esc(block.get("source", ""))
+
+    th_html = "".join(
+        f'<th align="left" style="padding:9px 10px;background:#2f524d;color:#ffffff;font-size:12.5px;font-weight:700;border-bottom:2px solid #223d39;">{_esc(c)}</th>'
+        for c in columns
+    )
+    tr_list = []
+    for idx, row in enumerate(rows):
+        bg = "#ffffff" if idx % 2 == 0 else "#f6faf8"
+        cells = []
+        for ci, cell in enumerate(row[:len(columns)]):
+            weight = "font-weight:700;color:#1b3530;" if ci == 0 else "color:#243330;"
+            cells.append(
+                f'<td valign="top" style="padding:8px 10px;font-size:13px;line-height:1.45;border-bottom:1px solid #e3ece9;{weight}">{_esc_bold(cell)}</td>'
+            )
+        tr_list.append(f'<tr style="background:{bg};">' + "".join(cells) + "</tr>")
+
+    return f"""
+<div style="margin:18px 0 22px;border:1px solid #d5e3df;border-radius:10px;overflow:hidden;background:#ffffff;">
+  <div style="padding:13px 15px 10px;background:#f4f9f7;border-bottom:1px solid #e0ebe7;">
+    {f'<div style="font-size:15px;font-weight:800;color:#1a3631;">{title}</div>' if title else ''}
+    {f'<div style="font-size:12.5px;color:#5a6e6a;margin-top:2px;">{subtitle}</div>' if subtitle else ''}
+  </div>
+  <div style="overflow-x:auto;-webkit-overflow-scrolling:touch;">
+    <table width="100%" cellpadding="0" cellspacing="0" border="0" style="border-collapse:collapse;min-width:460px;">
+      <thead><tr>{th_html}</tr></thead>
+      <tbody>{"".join(tr_list)}</tbody>
+    </table>
+  </div>
+  {f'<div style="font-size:11.5px;color:#6c7f7b;padding:8px 14px;background:#fafcfb;">{source}</div>' if source else ''}
+</div>"""
+
+
+def render_bloomberg_chart_png(block: dict) -> bytes | None:
+    """Vẽ biểu đồ PNG tối giản phong cách Bloomberg (bar_chart / line_chart) bằng matplotlib."""
+    labels = block.get("labels") or []
+    raw_values = block.get("values") or []
+    if len(labels) < 2 or len(labels) != len(raw_values):
+        return None
+    try:
+        values = [float(v) for v in raw_values]
+    except (TypeError, ValueError):
+        return None
+
+    try:
+        import matplotlib
+        matplotlib.use("Agg")
+        import matplotlib.pyplot as plt
+        import matplotlib.patches as mpatches
+    except Exception as e:
+        print(f"  ⚠️  Không thể import matplotlib để vẽ biểu đồ: {e}")
+        return None
+
+    chart_type = block.get("type", "bar_chart")
+    title = str(block.get("title", "")).strip()
+    subtitle = str(block.get("subtitle", "")).strip()
+    unit = str(block.get("unit", "")).strip()
+    source = str(block.get("source", "")).strip()
+    highlight_idx = block.get("highlight_index")
+    ref_line = block.get("reference_line")
+
+    plt.rcParams["font.sans-serif"] = ["DejaVu Sans", "Arial", "Helvetica"]
+    plt.rcParams["axes.unicode_minus"] = False
+
+    fig, ax = plt.subplots(figsize=(7.2, 3.85), dpi=180)
+    fig.patch.set_facecolor("#ffffff")
+    ax.set_facecolor("#ffffff")
+
+    x = list(range(len(labels)))
+    amber = "#ff9f1c"
+    charcoal = "#111827"
+    accent_color = amber
+
+    if chart_type == "line_chart":
+        val_min, val_max = min(values), max(values)
+        span = max(val_max - val_min, abs(val_max) * 0.15, 0.5)
+        y_lo = val_min - span * 0.25
+        y_hi = val_max + span * 0.32
+        ax.plot(x, values, color=amber, linewidth=2.6, marker="o", markersize=6.5,
+                markerfacecolor=charcoal, markeredgecolor="#ffffff", markeredgewidth=1.2, zorder=4)
+        ax.fill_between(x, values, y_lo, color=amber, alpha=0.10, zorder=2)
+        y_span = y_hi - y_lo
+    else:
+        colors = [
+            charcoal if (isinstance(highlight_idx, int) and i == highlight_idx) else amber
+            for i in range(len(values))
+        ]
+        bar_w = 0.54 if len(values) <= 6 else 0.64
+        ax.bar(x, values, width=bar_w, color=colors, edgecolor="none", zorder=3)
+        y_max = max(values)
+        y_min = min(0.0, min(values))
+        y_span = max(y_max - y_min, 0.5)
+        y_lo = y_min - (y_span * 0.16 if y_min < 0 else 0)
+        y_hi = y_max + max(y_span * 0.24, 0.4)
+
+    # Nhãn giá trị trực tiếp trên cột / điểm
+    pad = max(y_span * 0.04, 0.06)
+    for xi, val in zip(x, values):
+        val_txt = f"{val:g}{unit}" if unit in ("%", "x") else (f"{val:g} {unit}".strip() if unit else f"{val:g}")
+        va = "bottom" if val >= 0 else "top"
+        offset = pad if val >= 0 else -pad
+        ax.text(xi, val + offset, val_txt, ha="center", va=va, fontsize=8.8,
+                fontweight="bold", color="#111827", zorder=5)
+
+    # Đường tham chiếu (VD: Mục tiêu lạm phát 2%)
+    if isinstance(ref_line, dict) and ref_line.get("value") is not None:
+        try:
+            rv = float(ref_line["value"])
+            rlabel = str(ref_line.get("label", "")).strip()
+            ax.axhline(rv, color="#dc2626", linestyle="--", linewidth=1.2, alpha=0.85, zorder=3)
+            if rlabel:
+                ax.text(len(x) - 0.55, rv + pad * 0.5, rlabel, ha="right", va="bottom",
+                        fontsize=8.2, fontweight="bold", color="#dc2626")
+            if rv < y_lo:
+                y_lo = rv - pad * 2
+            if rv > y_hi:
+                y_hi = rv + pad * 3
+        except (TypeError, ValueError):
+            pass
+
+    # Trục Y bên phải, lưới ngang mảnh kiểu Bloomberg
+    ax.yaxis.tick_right()
+    ax.yaxis.set_label_position("right")
+    ax.grid(axis="y", color="#e5e7eb", linewidth=0.9, zorder=1)
+    ax.set_axisbelow(True)
+    if y_lo <= 0 <= y_hi:
+        ax.axhline(0, color="#111827", linewidth=1.0, zorder=3)
+
+    for spine in ("top", "left", "right"):
+        ax.spines[spine].set_visible(False)
+    ax.spines["bottom"].set_color("#d1d5db")
+    ax.spines["bottom"].set_linewidth(0.9)
+
+    wrapped_labels = [
+        str(l) if "\n" in str(l) else textwrap.fill(str(l), width=14)
+        for l in labels
+    ]
+    ax.set_xticks(x)
+    ax.set_xticklabels(wrapped_labels, fontsize=8.6, color="#1f2937")
+    ax.tick_params(axis="x", length=4, color="#9ca3af", pad=4)
+    ax.tick_params(axis="y", length=0, labelsize=8.5, colors="#4b5563", pad=6)
+    ax.set_ylim(y_lo, y_hi)
+
+    # Tiêu đề đậm góc trái (tự wrap nếu dài) + chú thích màu cam kiểu Bloomberg
+    wrapped_title = textwrap.fill(title, width=56)
+    title_lines = wrapped_title.count("\n") + 1
+    fig.text(0.04, 0.94, wrapped_title, fontsize=12.8, fontweight="bold", color="#0f172a", ha="left", va="top")
+    if subtitle:
+        patch = mpatches.Patch(color=accent_color, label=subtitle)
+        ax.legend(handles=[patch], loc="upper left", bbox_to_anchor=(-0.02, 1.15),
+                  frameon=False, fontsize=9.0, handlelength=0.85, handleheight=0.85, labelcolor="#334155")
+
+    if source:
+        fig.text(0.04, 0.025, source, fontsize=8.2, color="#64748b", ha="left", va="bottom")
+
+    top_margin = 0.72 if title_lines >= 2 else 0.77
+    plt.subplots_adjust(left=0.04, right=0.91, top=top_margin, bottom=0.19)
+    buf = io.BytesIO()
+    fig.savefig(buf, format="png", dpi=180, facecolor="#ffffff")
+    plt.close(fig)
+    return buf.getvalue()
+
+
+def render_email_html(
+    markdown_text: str,
+    visual_blocks: list[dict] | None = None,
+    inline_mode: str = "cid",
+) -> tuple[str, list[tuple[str, bytes]]]:
+    """Tạo HTML hoàn chỉnh cho email kèm các khối trực quan (KPI cards, bảng, biểu đồ PNG).
+    inline_mode='cid' dùng cho gửi email thật; inline_mode='data_uri' dùng cho file HTML xem trước."""
+    today = now_vn().strftime("%d/%m/%Y")
+    hour  = now_vn().strftime("%H:%M")
+
+    body_html = md_to_html(markdown_text).replace("\n", "<br>")
+    inline_images: list[tuple[str, bytes]] = []
+    top_blocks_html: list[str] = []
+    chart_seq = 0
+
+    for block in (visual_blocks or []):
+        btype = block.get("type")
+        rendered = ""
+        if btype == "kpi_cards":
+            rendered = render_kpi_cards_html(block)
+        elif btype == "table":
+            rendered = render_table_html(block)
+        elif btype in ("bar_chart", "line_chart"):
+            png = render_bloomberg_chart_png(block)
+            if png:
+                chart_seq += 1
+                cid = f"tapro_chart_{chart_seq}"
+                if inline_mode == "data_uri":
+                    src = "data:image/png;base64," + base64.b64encode(png).decode("ascii")
+                else:
+                    src = f"cid:{cid}"
+                    inline_images.append((cid, png))
+                alt = _esc(block.get("title", "Biểu đồ thị trường"))
+                rendered = (
+                    f'<div style="margin:18px 0 22px;border:1px solid #e2e8f0;border-radius:10px;'
+                    f'overflow:hidden;background:#ffffff;padding:8px;">'
+                    f'<img src="{src}" alt="{alt}" style="display:block;width:100%;height:auto;border-radius:6px;" />'
+                    f'</div>'
+                )
+        if not rendered:
+            continue
+
+        art_url = block.get("article_url", "")
+        escaped_url = art_url.replace("&", "&amp;")
+        anchor = f'<a href="{escaped_url}">đọc thêm</a>'
+        if art_url and anchor in body_html:
+            body_html = body_html.replace(anchor, anchor + rendered, 1)
+        else:
+            top_blocks_html.append(rendered)
+
+    visuals_top = "".join(top_blocks_html)
+    html = f"""<!DOCTYPE html>
+<html lang="vi">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <style>
+    body      {{ font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif;
+                 font-size: 15px; background: #f5f5f5; margin: 0; padding: 20px; color: #1a1a1a; }}
+    .card     {{ background: #fff; border-radius: 12px; max-width: 720px;
+                 margin: 0 auto; padding: 32px 36px; box-shadow: 0 2px 8px rgba(0,0,0,.08); }}
+    .timestamp{{ font-size: 14px; color: #888; margin-bottom: 18px; }}
+    b         {{ color: #111; }}
+    a         {{ color: #1a73e8; text-decoration: none; font-weight: 500; }}
+    a:hover   {{ text-decoration: underline; }}
+    p         {{ font-size: 15px; line-height: 1.8; margin: 10px 0; }}
+    .footer   {{ font-size: 13px; color: #bbb; margin-top: 28px; text-align: center; }}
+  </style>
+</head>
+<body>
+  <div class="card">
+    <div class="timestamp">🕐 {today} · {hour} (GMT+7)</div>
+    {visuals_top}
+    {body_html}
+    <div class="footer">TApro Daily Digest · Powered by Gemini AI</div>
+  </div>
+</body>
+</html>"""
+    return html, inline_images
 
 
 # ─── Send Email ───────────────────────────────────────────────────────────────
@@ -1274,55 +1741,38 @@ def get_or_create_thread_id(sent: dict) -> str:
 
 
 
-def send_email(markdown_text: str, thread_id: str) -> None:
+def send_email(markdown_text: str, thread_id: str, visual_blocks: list[dict] | None = None) -> None:
     if not all([EMAIL_SENDER, EMAIL_PASSWORD, EMAIL_RECIPIENT]):
         raise RuntimeError("Chưa cấu hình EMAIL_SENDER / EMAIL_APP_PASSWORD / EMAIL_RECIPIENT")
     try:
-        today = now_vn().strftime("%d/%m/%Y")
-        hour  = now_vn().strftime("%H:%M")
-
         # Subject cố định → Gmail gom tất cả vào 1 thread
         subject = "📊 TApro — Bản tin thị trường"
 
         # Message-ID riêng cho email này
         this_msg_id = f"<tapro-{int(time.time())}-{uuid.uuid4().hex[:8]}@gmail.com>"
 
-        # Chuyển Markdown → HTML
-        body_html = md_to_html(markdown_text)
-
-        html = f"""<!DOCTYPE html>
-<html lang="vi">
-<head>
-  <meta charset="UTF-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1.0">
-  <style>
-    body      {{ font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif;
-                 font-size: 15px; background: #f5f5f5; margin: 0; padding: 20px; color: #1a1a1a; }}
-    .card     {{ background: #fff; border-radius: 12px; max-width: 680px;
-                 margin: 0 auto; padding: 32px 36px; box-shadow: 0 2px 8px rgba(0,0,0,.08); }}
-    .timestamp{{ font-size: 14px; color: #888; margin-bottom: 20px; }}
-    b         {{ color: #111; }}
-    a         {{ color: #1a73e8; text-decoration: none; font-weight: 500; }}
-    a:hover   {{ text-decoration: underline; }}
-    p         {{ font-size: 15px; line-height: 1.8; margin: 10px 0; }}
-    .footer   {{ font-size: 13px; color: #bbb; margin-top: 28px; text-align: center; }}
-  </style>
-</head>
-<body>
-  <div class="card">
-    <div class="timestamp">🕐 {today} · {hour} (GMT+7)</div>
-    {body_html.replace(chr(10), '<br>')}
-    <div class="footer">TApro Daily Digest · Powered by Gemini AI</div>
-  </div>
-</body>
-</html>"""
+        # Chuyển Markdown + Dynamic Visual Blocks → HTML + inline PNG charts
+        html, inline_images = render_email_html(markdown_text, visual_blocks=visual_blocks, inline_mode="cid")
 
         # Hỗ trợ nhiều email: EMAIL_RECIPIENT có thể là "a@gmail.com,b@gmail.com,..."
         recipients = [e.strip() for e in EMAIL_RECIPIENT.split(",") if e.strip()]
         if not recipients:
             raise RuntimeError("EMAIL_RECIPIENT không có địa chỉ hợp lệ")
 
-        msg = MIMEMultipart("alternative")
+        if inline_images:
+            msg = MIMEMultipart("related")
+            alt = MIMEMultipart("alternative")
+            alt.attach(MIMEText(html, "html", "utf-8"))
+            msg.attach(alt)
+            for cid, png_bytes in inline_images:
+                img = MIMEImage(png_bytes, _subtype="png")
+                img.add_header("Content-ID", f"<{cid}>")
+                img.add_header("Content-Disposition", "inline", filename=f"{cid}.png")
+                msg.attach(img)
+        else:
+            msg = MIMEMultipart("alternative")
+            msg.attach(MIMEText(html, "html", "utf-8"))
+
         msg["Subject"]    = subject
         msg["From"]       = f"Tin tức hàng ngày <{EMAIL_SENDER}>"
         msg["To"]         = ", ".join(recipients)
@@ -1330,12 +1780,11 @@ def send_email(markdown_text: str, thread_id: str) -> None:
         # Gom vào 1 thread bằng cách reference về message gốc
         msg["In-Reply-To"] = thread_id
         msg["References"]  = thread_id
-        msg.attach(MIMEText(html, "html", "utf-8"))
 
         with smtplib.SMTP_SSL("smtp.gmail.com", 465) as smtp:
             smtp.login(EMAIL_SENDER, EMAIL_PASSWORD)
             smtp.sendmail(EMAIL_SENDER, recipients, msg.as_string())
-        print(f"  ✅ Đã gửi email → {len(recipients)} địa chỉ: {', '.join(recipients)}")
+        print(f"  ✅ Đã gửi email → {len(recipients)} địa chỉ ({len(inline_images)} biểu đồ inline): {', '.join(recipients)}")
     except Exception as e:
         print(f"  ⚠️  Gửi email thất bại: {e}")
         raise
@@ -1568,6 +2017,7 @@ def main():
     print(f"  Top bài (>={MIN_SCORE} điểm): {len(top)} bài | Tham khảo: {len(refs)} bài")
 
     using_refs_as_digest = False
+    visual_blocks: list[dict] = []
     if not top:
         if not refs:
             print(f"  ⚠️ Hôm nay không có bài nào đạt ≥{MIN_SCORE - 1} điểm để gửi.")
@@ -1579,6 +2029,14 @@ def main():
         # Tạo digest chính từ Gemini
         print(f"  Đang tạo bản tin từ {len(top)} bài...")
         digest = build_digest(top)
+        try:
+            print("  Đang tạo khối trực quan (KPI / bảng / biểu đồ)...")
+            visual_blocks = build_visual_blocks(top)
+            types_str = ", ".join(b.get("type", "?") for b in visual_blocks) or "không có"
+            print(f"  Visual blocks: {len(visual_blocks)} khối ({types_str})")
+        except Exception as e:
+            visual_blocks = []
+            print(f"  ⚠️  Visual blocks lỗi (bỏ qua, vẫn gửi email): {e}")
 
     # Gắn thêm phần Tin tham khảo — chèn TRƯỚC phần Rủi ro & Gợi ý
     if refs and not using_refs_as_digest:
@@ -1660,7 +2118,7 @@ def main():
 
     # Gửi Email
     try:
-        send_email(digest, thread_id)
+        send_email(digest, thread_id, visual_blocks=visual_blocks)
     except Exception as e:
         print(f"  ❌ Email thất bại: {e}")
         raise
