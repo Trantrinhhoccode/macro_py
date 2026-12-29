@@ -1259,10 +1259,18 @@ def md_to_html(text: str) -> str:
     text = text.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
     text = re.sub(r"\[([^\]]+)\]\(([^)]+)\)",
                   lambda m: f'<a href="{m.group(2)}">{m.group(1)}</a>', text)
-    text = re.sub(r"\*\*(.+?)\*\*", r"<b>\1</b>", text, flags=re.DOTALL)
-    text = re.sub(r"(?<![*\w])\*([^*\n][^*\n]*?)\*(?![*\w])", r"<b>\1</b>", text)
-    text = re.sub(r"^[ \t]*\*[ \t]+", "•  ", text, flags=re.MULTILINE)
-    return text
+    lines = []
+    for line in text.split("\n"):
+        # Chỉ bắt cặp **...** trong cùng 1 dòng — tránh 1 dấu ** bị thiếu làm đảo ngược in đậm toàn email
+        if line.strip().startswith("**") and line.count("**") == 1:
+            line = f"<b>{line.strip()[2:].strip()}</b>"
+        else:
+            line = re.sub(r"\*\*([^*\n]+?)\*\*", r"<b>\1</b>", line)
+            line = line.replace("**", "")  # dọn dấu ** lẻ còn sót nếu Gemini quên đóng
+        line = re.sub(r"(?<![*\w])\*([^*\n]+?)\*(?![*\w])", r"<b>\1</b>", line)
+        line = re.sub(r"^[ \t]*\*[ \t]+", "•  ", line)
+        lines.append(line)
+    return "\n".join(lines)
 
 
 def build_visual_blocks(articles: list[dict]) -> list[dict]:
